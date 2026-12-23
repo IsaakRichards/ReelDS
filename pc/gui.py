@@ -49,6 +49,7 @@ class App:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.proc = None
+        self.formatting = False
         self.lines = queue.Queue()
         self.n_jobs = 0
         self.file_pct = {}
@@ -106,7 +107,11 @@ class App:
         f2.columnconfigure(0, weight=1)
         self.sd = tk.StringVar(value=self.cfg.get("sd", ""))
         ttk.Entry(f2, textvariable=self.sd).grid(row=0, column=0, sticky="ew", padx=(8, 4), pady=8)
-        ttk.Button(f2, text="Browse…", command=self.pick_sd).grid(row=0, column=1, padx=8, pady=8)
+        ttk.Button(f2, text="Browse…", command=self.pick_sd).grid(row=0, column=1, padx=(8, 4), pady=8)
+        self.format_btn = None
+        if sys.platform == "win32":
+            self.format_btn = ttk.Button(f2, text="Format card…", command=self.format_sd)
+            self.format_btn.grid(row=0, column=2, padx=(0, 8), pady=8)
 
         # 3. options
         f3 = ttk.LabelFrame(main, text="3. Options")
@@ -223,6 +228,119 @@ class App:
             self.sd.set(d)
             self.save_cfg()
 
+    def set_busy(self, busy):
+        for b in (self.build_btn, self.test_btn, self.format_btn):
+            if b:
+                b["state"] = "disabled" if busy else "normal"
+
+    def format_sd(self):
+        """Erase a new SD card and format it as FAT32 (sdformat.py does the work)."""
+        if self.proc or self.formatting:
+            return
+        sys.path.insert(0, str(HERE))
+        import sdformat
+
+        win = tk.Toplevel(self.root)
+        win.title("Format SD card")
+        win.transient(self.root)
+        win.resizable(False, False)
+        frm = ttk.Frame(win, padding=12)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, wraplength=430, justify="left",
+                  text="Gets a new SD card ready for the DSi (FAT32, 32 KB clusters). Put the card in "
+                       "this PC's reader, then pick it here. Only memory cards and USB sticks are "
+                       "listed.").grid(row=0, column=0, columnspan=2, sticky="w")
+        lb = tk.Listbox(frm, height=4, width=62, activestyle="none", exportselection=False)
+        lb.grid(row=1, column=0, columnspan=2, sticky="ew", pady=8)
+        warn = ttk.Label(frm, foreground="#b00000", wraplength=430, justify="left")
+        warn.grid(row=2, column=0, columnspan=2, sticky="w")
+        ttk.Label(frm, text="Type ERASE to confirm:").grid(row=3, column=0, sticky="w", pady=8)
+        typed = tk.StringVar()
+        entry = ttk.Entry(frm, textvariable=typed, width=14)
+        entry.grid(row=3, column=1, sticky="w", pady=8)
+        cards = []
+
+        def picked():
+            sel = lb.curselection()
+            return cards[sel[0]] if sel and cards else None
+
+        def update(*_):
+            c = picked()
+            if c:
+                where = " and ".join(c["drives"]) or "this card"
+                warn["text"] = (f"EVERYTHING on {where} ({c['name']}, {c['size'] / 1e9:.0f} GB) will be "
+                                "permanently erased. This can't be undone.")
+            else:
+                warn["text"] = "" if cards else "No card found. Put one in the reader and press Refresh."
+            go["state"] = "normal" if c and typed.get().strip().upper() == "ERASE" else "disabled"
+
+        def refresh():
+            typed.set("")
+            lb.delete(0, "end")
+            try:
+                cards[:] = sdformat.list_cards()
+            except OSError as exc:
+                cards[:] = []
+                messagebox.showerror("ReelDS", f"Couldn't look for cards:\n{exc}", parent=win)
+            for c in cards:
+                lb.insert("end", f"{' '.join(c['drives']) or '(no drive letter)'}   "
+                                 f"{c['size'] / 1e9:.0f} GB   {c['name']}")
+            update()        # nothing is pre-selected: the card has to be picked by hand
+
+        def start():
+            c = picked()
+            if not c or self.proc or self.formatting:
+                return
+            win.destroy()
+            self.formatting = True
+            self.set_busy(True)
+            self.status.set("Formatting the SD card… (Windows will ask for permission) Don't remove it.")
+            self.progress["mode"] = "indeterminate"
+            self.progress.start(15)
+            done = queue.Queue()
+
+            def work():
+                try:
+                    done.put((sdformat.format_card(c), None))
+                except Exception as exc:
+                    done.put((None, exc))
+
+            threading.Thread(target=work, daemon=True).start()
+            self.root.after(200, lambda: self.format_poll(done))
+
+        btns = ttk.Frame(frm)
+        btns.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(6, 0))
+        ttk.Button(btns, text="Refresh", command=refresh).pack(side="left")
+        ttk.Button(btns, text="Cancel", command=win.destroy).pack(side="right")
+        go = ttk.Button(btns, text="Erase and format", command=start, state="disabled")
+        go.pack(side="right", padx=6)
+        lb.bind("<<ListboxSelect>>", lambda _e: (typed.set(""), update()))
+        typed.trace_add("write", update)
+        refresh()
+        win.grab_set()
+
+    def format_poll(self, done):
+        try:
+            drive, exc = done.get_nowait()
+        except queue.Empty:
+            self.root.after(200, lambda: self.format_poll(done))
+            return
+        self.formatting = False
+        self.set_busy(False)
+        self.progress.stop()
+        self.progress["mode"] = "determinate"
+        self.progress["value"] = 0
+        if exc:
+            self.status.set("Formatting didn't finish.")
+            messagebox.showerror("ReelDS", f"Formatting didn't finish:\n{exc}")
+            return
+        if drive:
+            self.sd.set(drive + "\\")
+            self.save_cfg()
+            self.status.set(f"The card is ready as {drive} - now press Build SD card.")
+        else:
+            self.status.set("The card is formatted. Take it out, put it back in, then choose it with Browse.")
+
     def write_log(self, text):
         self.log["state"] = "normal"
         self.log.insert("end", text)
@@ -230,7 +348,7 @@ class App:
         self.log["state"] = "disabled"
 
     def run(self, args, title):
-        if self.proc:
+        if self.proc or self.formatting:
             return
         self.save_cfg()
         self.log["state"] = "normal"
@@ -240,8 +358,7 @@ class App:
         self.n_jobs, self.file_pct = 0, {}
         self.cancelled = False
         self.status.set(title)
-        for b in (self.build_btn, self.test_btn):
-            b["state"] = "disabled"
+        self.set_busy(True)
         self.cancel_btn["state"] = "normal"
 
         kw = {}
@@ -299,6 +416,9 @@ class App:
             p.kill()
 
     def on_close(self):
+        if self.formatting:
+            messagebox.showinfo("ReelDS", "The SD card is still being formatted. Wait for it to finish.")
+            return
         if self.proc and not messagebox.askyesno("ReelDS", "An encode is running. Stop it and quit?"):
             return
         self.cancel()
@@ -345,8 +465,7 @@ class App:
     def finished(self):
         rc = self.proc.returncode if self.proc else -1
         self.proc = None
-        for b in (self.build_btn, self.test_btn):
-            b["state"] = "normal"
+        self.set_busy(False)
         self.cancel_btn["state"] = "disabled"
         if rc == 0:
             self.progress["value"] = 100

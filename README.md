@@ -25,7 +25,11 @@ which OS/CPU you're on and unpacks the matching set into `.runtime/` the first t
 pick the SD card, press **Build SD card**. It shows progress, remembers your folders, and
 **Preview DSi menu** shows exactly what the DSi's screens will look like (home + every show).
 **Arrange rows…** sets the order of the home-screen rows (e.g. Shows before Movies); it's applied
-on the next Build, which is quick because nothing is re-encoded. From a terminal:
+on the next Build, which is quick because nothing is re-encoded.
+**Format card…** (Windows) erases a new SD card and sets it up for the DSi: one FAT32
+partition with 32 KB clusters, at any size up to 2 TB (Windows itself often refuses FAT32
+above 32 GB). It only lists memory cards and USB sticks, and asks you to type ERASE first.
+From a terminal:
 `build … --row-order Shows Movies` (rows not listed follow A–Z; `reelds rows <folders>` lists them).
 
 Or from a terminal:
