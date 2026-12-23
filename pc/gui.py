@@ -361,13 +361,18 @@ class App:
         self.set_busy(True)
         self.cancel_btn["state"] = "normal"
 
-        kw = {}
+        kw, exe = {}, sys.executable
         if sys.platform == "win32":
+            # The encoder's worker processes only pass their output on under python.exe; started
+            # from pythonw.exe their progress lines are lost. CREATE_NO_WINDOW keeps it hidden.
+            console_exe = Path(exe).with_name("python.exe")
+            if Path(exe).name.lower() == "pythonw.exe" and console_exe.exists():
+                exe = str(console_exe)
             kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
         else:
             kw["start_new_session"] = True
         env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
-        self.proc = subprocess.Popen([sys.executable, "-u", str(SCRIPT), *args], stdout=subprocess.PIPE,
+        self.proc = subprocess.Popen([exe, "-u", str(SCRIPT), *args], stdout=subprocess.PIPE,
                                      stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=env,
                                      text=True, encoding="utf-8", errors="replace", bufsize=1, **kw)
         threading.Thread(target=self._reader, args=(self.proc,), daemon=True).start()
@@ -451,7 +456,7 @@ class App:
         m = re.match(r"\s*\[(.+?)\] done:", line)
         if m:
             self.file_pct[m.group(1)] = 100
-        m = re.match(r"\s*!! failed: (.+?):", line)
+        m = re.match(r"\s*!! failed: (.+?\.\w+): ", line)
         if m:
             self.file_pct[Path(m.group(1)).stem[:40]] = 100
         if self.n_jobs and self.file_pct:
