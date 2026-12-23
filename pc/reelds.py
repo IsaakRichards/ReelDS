@@ -922,13 +922,14 @@ SEASON_RE = re.compile(r"^(?:season|series|staffel|saison|temporada|s)\s*\d+\b|^
 SERIES_ART = ("folder", "poster", "cover", "show", "series", "fanart")
 
 
-def find_series(files):
+def find_series(files, known=()):
     """Map each video to the show folder it belongs to (or None).
 
     A folder is a show if it has a series.txt, or holds episode-named videos, or holds
     season folders ("Season 1", "S02", "Specials"...). Season folders are never shows
     themselves, and library roots aren't either (unless they have a series.txt), so
     Shows/Ninjago/Season 1/ep.mkv -> show "Ninjago", season row "Season 1".
+    `known` holds folders that count as shows anyway (their originals are gone from the PC).
     """
     direct, children = {}, {}
     for root, p in files:
@@ -943,7 +944,7 @@ def find_series(files):
         if f in cache:
             return cache[f]
         r = False
-        if (f / "series.txt").exists():
+        if f in known or (f / "series.txt").exists():
             r = True
         elif f != root and not SEASON_RE.match(f.name):
             if any(EP_RE.search(p.stem) for p in direct.get(f, [])):
@@ -1014,17 +1015,90 @@ def order_rows(names, wanted=None, default_key=natural_key):
     return wanted + rest
 
 
-def home_row_names(library, games=()):
+def video_id(root: Path, p: Path) -> str:
+    return hashlib.sha1(str(Path(root.name) / p.relative_to(root)).lower().encode()).hexdigest()[:8]
+
+
+# What the card needs to stay in the menu without the original videos: reelds/pc/library.json
+# (title, show, season, length... of every video) and reelds/pc/art/. Only the PC reads these.
+def read_card_library(out_root: Path) -> dict:
+    f = out_root / "pc" / "library.json"
+    if not f.exists():
+        return {"videos": {}, "shows": {}, "removed": []}
+    lib = json.loads(f.read_text(encoding="utf-8"))
+    return {"videos": lib["videos"], "shows": lib["shows"], "removed": lib.get("removed", [])}
+
+
+def write_card_library(out_root: Path, lib: dict):
+    f = out_root / "pc" / "library.json"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    tmp = f.with_suffix(".tmp")
+    tmp.write_text(json.dumps(lib, indent=1), encoding="utf-8")
+    os.replace(tmp, f)
+
+
+def missing_originals(lib: dict, library=()) -> dict:
+    """{id: (root, path)} of recorded videos whose original is no longer on this PC. A folder of
+    the same name in `library` stands in for the recorded one (say, a changed drive letter)."""
+    roots = {}
+    for r in library:
+        roots.setdefault(Path(r).resolve().name.lower(), Path(r).resolve())
+    out = {}
+    for vid, rec in lib["videos"].items():
+        old = Path(rec["root"])
+        root = roots.get(old.name.lower(), old)
+        if not (root / rec["rel"]).exists() and not (old / rec["rel"]).exists():
+            out[vid] = (root, root / rec["rel"])
+    return out
+
+
+def scan_with_kept(library, lib: dict):
+    """scan_library plus the videos that now live only on the card -> files, shows, {path: id}"""
+    files = scan_library(library)
+    here = {video_id(root, p) for root, p in files}
+    gone = {v: rp for v, rp in missing_originals(lib, library).items()
+            if v not in here and v not in lib["removed"]}
+    if gone:    # a renamed or moved file is already back under its new name: don't list it twice
+        sigs = {(p.stat().st_size, int(p.stat().st_mtime)) for _, p in files}
+        gone = {v: rp for v, rp in gone.items() if tuple(lib["videos"][v]["sig"][:2]) not in sigs}
+    known = {root / lib["videos"][v]["show"] for v, (root, _) in gone.items()
+             if lib["videos"][v]["show"] is not None}
+    files = files + list(gone.values())
+    return files, find_series(files, known), {p: v for v, (_, p) in gone.items()}
+
+
+def card_only_shows(sd) -> dict:
+    """{name: [ids]} of shows (and rows of films) on the card whose originals are gone."""
+    lib = read_card_library(Path(sd) / "reelds")
+    out = {}
+    for vid, (root, p) in missing_originals(lib).items():
+        rec = lib["videos"][vid]
+        if vid not in lib["removed"]:
+            name = rec["title"] if rec["show"] is None else (root / rec["show"]).name
+            out.setdefault(name, []).append(vid)
+    return dict(sorted(out.items(), key=lambda kv: natural_key(kv[0])))
+
+
+def remove_from_card(sd, ids):
+    """Take videos off the card. The files go at the end of the next build, once the menu no
+    longer lists them."""
+    out_root = Path(sd) / "reelds"
+    lib = read_card_library(out_root)
+    lib["removed"] = sorted(set(lib["removed"]) | set(ids))
+    write_card_library(out_root, lib)
+
+
+def home_row_names(library, games=(), sd=None):
     """The home-page rows a build of these folders would produce, in default order, without
     encoding anything (used by the GUI's "Arrange rows" window)."""
-    files = scan_library(library)
-    shows = find_series(files)
+    lib = read_card_library(Path(sd) / "reelds") if sd else {"videos": {}, "shows": {}, "removed": []}
+    files, shows, kept = scan_with_kept(library, lib)
     names = set()
     for root, p in files:
         show = shows[p]
         if show is None:
             cat = row_name(p.parent, root)
-            side_cat = read_sidecar(p).get("category")
+            side_cat = lib["videos"][kept[p]]["category"] if p in kept else read_sidecar(p).get("category")
             names.add(side_cat or cat)
         else:
             names.add(row_name(show.parent, root) if show != root else root.name)
@@ -1051,12 +1125,25 @@ def cmd_build(a):
                 "keyint": a.keyint, "max_rate": a.max_rate}
     skey = json.dumps([ENCODER_VERSION, settings], sort_keys=True)
 
+    try:
+        lib = read_card_library(out_root)
+    except (OSError, ValueError, KeyError) as exc:
+        if a.keep_missing or a.prune:   # don't risk the only copy of something
+            sys.exit(f"error: couldn't read {out_root / 'pc' / 'library.json'}: {exc}")
+        lib = {"videos": {}, "shows": {}, "removed": []}
     entries = []
-    files = scan_library(a.library)
-    shows = find_series(files)
+    if a.keep_missing:
+        files, shows, kept = scan_with_kept(a.library, lib)
+        on_card = set(os.listdir(vid_dir)) if kept else set()
+        lost = [p for p, v in kept.items() if not {f"{v}.rdv", f"{v}.rda"} <= on_card]
+        for p in lost:
+            log(f"  !! not on the card any more, and no original to convert: {p}")
+        files = [(r, p) for r, p in files if p not in lost]
+    else:
+        files, kept = scan_library(a.library), {}
+        shows = find_series(files)
     for root, p in files:
-        rel = p.relative_to(root)
-        vid = hashlib.sha1(str(Path(root.name) / rel).lower().encode()).hexdigest()[:8]
+        vid = kept.get(p) or video_id(root, p)
         show = shows[p]
         if show is None:
             category, season = row_name(p.parent, root), None
@@ -1064,15 +1151,22 @@ def cmd_build(a):
             category = row_name(show.parent, root) if show != root else root.name
             sub = p.parent.relative_to(show).as_posix()
             season = "Episodes" if sub in ("", ".") else sub.replace("/", " - ")
-        stat = p.stat()
-        entries.append({"id": vid, "path": p, "category": category, "show": show, "season": season,
-                        "sig": [stat.st_size, int(stat.st_mtime), skey]})
+        e = {"id": vid, "path": p, "root": root, "category": category, "show": show, "season": season,
+             "kept": p in kept}
+        if e["kept"]:
+            e["sig"], e["tech"] = lib["videos"][vid]["sig"], lib["videos"][vid]["tech"]
+        else:
+            stat = p.stat()
+            e["sig"] = [stat.st_size, int(stat.st_mtime), skey]
+        entries.append(e)
     if not entries:
         sys.exit("no videos found")
-    log(f"found {len(entries)} video(s)")
+    log(f"found {len(entries)} video(s)" + (f", {len(kept)} of them only on the card" if kept else ""))
 
     jobs = []
     for e in entries:
+        if e["kept"]:
+            continue
         m = manifest.get(e["id"])
         out_v, out_a = vid_dir / f"{e['id']}.rdv", vid_dir / f"{e['id']}.rda"
         if m and m.get("sig") == e["sig"] and out_v.exists() and out_a.exists() and not a.force:
@@ -1107,7 +1201,18 @@ def cmd_build(a):
     fonts = Fonts(a.font, a.font_bold)
     if not fonts.reg_path:
         log("warning: no TrueType font found, using Pillow's built-in font (use --font)")
+    art_dir = out_root / "pc" / "art"
+    art_dir.mkdir(parents=True, exist_ok=True)
     for e in entries:
+        rec = lib["videos"].get(e["id"])
+        if e["kept"]:
+            e["title"], e["year"], e["desc"] = rec["title"], rec["year"], rec["desc"]
+            e["category"] = rec["category"] or e["category"]
+            try:
+                e["art"] = Image.open(art_dir / f"{e['id']}.jpg").convert("RGB")
+            except OSError:
+                e["art"] = Image.new("RGB", (480, 270), BG_RGB)
+            continue
         side = read_sidecar(e["path"])
         title, year = parse_name(e["path"].stem)
         e["title"] = side.get("title", title)
@@ -1120,26 +1225,81 @@ def cmd_build(a):
             pick_thumbnail(e["path"], e["tech"]["duration"], cache / f"{e['id']}.png")
             art_p = cache / f"{e['id']}.png"
         e["art"] = Image.open(art_p).convert("RGB")
+        art_stat = Path(art_p).stat()
+        art_key = [art_stat.st_size, int(art_stat.st_mtime)]
+        if not rec or rec.get("art") != art_key:
+            thumb = e["art"].copy()
+            thumb.thumbnail((640, 480))
+            thumb.save(art_dir / f"{e['id']}.jpg", quality=88)
+        lib["videos"][e["id"]] = {
+            "root": str(e["root"]), "rel": e["path"].relative_to(e["root"]).as_posix(),
+            "show": None if e["show"] is None else e["show"].relative_to(e["root"]).as_posix(),
+            "category": side.get("category"), "title": e["title"], "year": e["year"], "desc": e["desc"],
+            "sig": e["sig"], "tech": e["tech"], "art": art_key}
 
-    pages = build_pages(entries, a.row_order)
+    show_info = {}
+    for e in entries:       # shows: live details while originals are here, the recorded ones after that
+        if e["show"] is None or (e["show"] in show_info and e["kept"]):
+            continue
+        key = (Path(e["root"].name) / e["show"].relative_to(e["root"])).as_posix().lower()
+        art_f = art_dir / f"show-{hashlib.sha1(key.encode()).hexdigest()[:8]}.jpg"
+        info = read_show(e["show"])
+        old = lib["shows"].get(key)
+        only_card = all(x["kept"] for x in entries if x["show"] == e["show"])
+        if old and only_card:
+            info["side"] = info["side"] or old["side"]
+            if info["art"] is None and old["art"] and art_f.exists():
+                info["art"] = Image.open(art_f).convert("RGB")
+        elif info["art"] is not None:
+            thumb = info["art"].copy()
+            thumb.thumbnail((640, 480))
+            thumb.save(art_f, quality=88)
+        lib["shows"][key] = {"side": info["side"], "art": info["art"] is not None}
+        show_info[e["show"]] = info
+
+    pages = build_pages(entries, a.row_order, show_info)
     write_catalog(out_root / "catalog.bin", pages, fonts)
     onoff = lambda v: None if v is None else v == "on"
     cfg = write_settings(a.out, autoplay=onoff(a.autoplay), lock_buttons=onoff(a.lock_buttons),
                          lock_touch=onoff(a.lock_touch), shuffle_tile=onoff(a.shuffle))
     log("settings: " + ", ".join(f"{k}={'on' if v else 'off'}" for k, v in cfg.items()))
 
+    keep = {e["id"] for e in entries}
+    drop = set(lib["removed"]) - keep       # removed by hand in the app
     if a.prune:
-        keep = {e["id"] for e in entries}
-        for f in vid_dir.iterdir():
-            if f.suffix in (".rdv", ".rda") and f.stem not in keep:
+        safe = keep | (set(missing_originals(lib, a.library)) if a.keep_missing else set())
+        moved = {tuple(e["sig"][:2]) for e in entries if not e["kept"]}
+        safe = {v for v in safe if v in keep or tuple(lib["videos"][v]["sig"][:2]) not in moved}
+        drop |= {n.partition(".")[0] for n in os.listdir(vid_dir)
+                 if n.endswith((".rdv", ".rda")) and n.partition(".")[0] not in safe}
+    for vid in sorted(drop):
+        for f in (vid_dir / f"{vid}.rdv", vid_dir / f"{vid}.rda", art_dir / f"{vid}.jpg"):
+            if f.exists():
                 f.unlink()
                 log(f"  pruned {f.name}")
+        lib["videos"].pop(vid, None)
+    lib["removed"] = []
+    write_card_library(out_root, lib)
+    if a.keep_missing:
+        log(f"keep on card: {len(entries)} video(s) are recorded on the card and no longer need "
+            "their originals on this PC")
     total = sum(f.stat().st_size for f in vid_dir.iterdir() if f.is_file())
     log(f"catalog: {len(pages[0]['rows'])} row(s), {len(pages) - 1} show(s), {len(entries)} video(s), "
         f"{total / 2**20:.0f} MB in {vid_dir}")
 
 
-def build_pages(entries, row_order=None):
+def read_show(folder: Path) -> dict:
+    """series.txt and artwork of a show folder"""
+    side = read_sidecar(folder / "series.txt") if (folder / "series.txt").exists() else {}
+    side.pop("art", None)
+    for stem in SERIES_ART:
+        for ext in ART_EXTS:
+            if (folder / (stem + ext)).exists():
+                return {"side": side, "art": Image.open(folder / (stem + ext)).convert("RGB")}
+    return {"side": side, "art": None}
+
+
+def build_pages(entries, row_order=None, show_info=None):
     """Page 0 is the home screen; every show gets its own page with one row per season."""
     shows = {}
     for e in entries:
@@ -1159,17 +1319,10 @@ def build_pages(entries, row_order=None):
         order = sorted(seasons, key=lambda n: (n == "Episodes" and len(seasons) > 1, natural_key(n)))
         rows = [(n, [("item", e) for e in sorted(seasons[n], key=lambda e: natural_key(e["path"].name))])
                 for n in order]
-        side = read_sidecar(folder / "series.txt") if (folder / "series.txt").exists() else {}
+        info = (show_info or {}).get(folder) or read_show(folder)
+        side, art = info["side"], info["art"]
         title, year = parse_name(folder.name)
         title = side.get("title", title)
-        art = None
-        for stem in SERIES_ART:
-            for ext in ART_EXTS:
-                if (folder / (stem + ext)).exists():
-                    art = Image.open(folder / (stem + ext)).convert("RGB")
-                    break
-            if art:
-                break
         first_ep = rows[0][1][0][1]
         page = {"title": title, "year": side.get("year", year), "desc": side.get("desc", ""),
                 "art": art or first_ep["art"], "rows": rows, "n_eps": len(eps), "n_seasons": len(rows)}
@@ -1442,7 +1595,8 @@ def cmd_selftest(a):
                                 quality="normal", fps=30, max_rate=600, audio_rate=32768, dither=6.0,
                                 keyint=5.0, jobs=1, font=None, font_bold=None, no_audio_boost=False,
                                 no_deinterlace=False, force=False, prune=False, autoplay=None,
-                                lock_buttons=None, lock_touch=None, shuffle=None, row_order=None)
+                                lock_buttons=None, lock_touch=None, shuffle=None, row_order=None,
+                                keep_missing=False)
         cmd_build(ns)
         vids = list((td / "sd" / "reelds" / "videos").glob("*.rdv"))
         n = sum(1 for _ in iter_decoded(vids[0]))
@@ -1474,6 +1628,8 @@ def main():
     b.add_argument("--no-deinterlace", action="store_true")
     b.add_argument("--force", action="store_true", help="re-encode everything")
     b.add_argument("--prune", action="store_true", help="delete encoded videos no longer in the library")
+    b.add_argument("--keep-missing", action="store_true",
+                   help="keep videos in the menu after their originals are deleted from the PC")
     b.add_argument("--autoplay", choices=("on", "off"), help="play the next episode automatically (default on)")
     b.add_argument("--lock-buttons", choices=("on", "off"), help="only A works during playback")
     b.add_argument("--lock-touch", choices=("on", "off"), help="touchscreen ignored during playback")

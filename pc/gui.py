@@ -76,7 +76,7 @@ class App:
         cfg = {"folders": list(self.folders.get(0, "end")), "sd": self.sd.get(),
                "row_order": self.row_order,
                "quality": self.quality.get(), "fps": self.fps.get(), "audio": self.audio.get(),
-               "prune": self.prune.get()}
+               "prune": self.prune.get(), "keep": self.keep.get()}
         try:
             config_path().parent.mkdir(parents=True, exist_ok=True)
             config_path().write_text(json.dumps(cfg, indent=1))
@@ -120,14 +120,20 @@ class App:
         self.fps = tk.IntVar(value=self.cfg.get("fps", 30))
         self.audio = tk.IntVar(value=self.cfg.get("audio", 32768))
         self.prune = tk.BooleanVar(value=self.cfg.get("prune", True))
+        self.keep = tk.BooleanVar(value=self.cfg.get("keep", False))
         self.force = tk.BooleanVar(value=False)
         self._combo(f3, "Quality", QUALITY, self.quality, 0)
         self._combo(f3, "Frame rate", FPS, self.fps, 1)
         self._combo(f3, "Audio", AUDIO, self.audio, 2)
+        ttk.Checkbutton(f3, text="Keep videos on the SD card after I delete them from this PC",
+                        variable=self.keep, command=self.save_cfg).grid(
+            row=3, column=0, columnspan=2, sticky="w", padx=8, pady=(6, 2))
+        ttk.Button(f3, text="Remove from card…", command=self.remove_kept).grid(
+            row=3, column=2, rowspan=2, padx=8, pady=(6, 2))
         ttk.Checkbutton(f3, text="Delete videos from the SD card that are no longer in my folders",
-                        variable=self.prune).grid(row=3, column=0, columnspan=2, sticky="w", padx=8, pady=(6, 2))
+                        variable=self.prune).grid(row=4, column=0, columnspan=2, sticky="w", padx=8, pady=2)
         ttk.Checkbutton(f3, text="Re-encode everything (only needed after changing options)",
-                        variable=self.force).grid(row=4, column=0, columnspan=2, sticky="w", padx=8, pady=(2, 8))
+                        variable=self.force).grid(row=5, column=0, columnspan=2, sticky="w", padx=8, pady=(2, 8))
 
         # 4. kid settings (settings.ini on the card; takes effect next time ReelDS starts)
         f4 = ttk.LabelFrame(main, text="4. Kid settings  (saved to the SD card right away, no rebuild needed)")
@@ -392,15 +398,77 @@ class App:
         if not sd or not Path(sd).is_dir():
             messagebox.showinfo("ReelDS", "Choose the SD card (or an output folder) first.")
             return
+        if self.prune.get() and not self.keep.get():
+            n = sum(map(len, self.card_only().values()))
+            if n and not messagebox.askyesno(
+                    "ReelDS", f"{n} video(s) are only on the SD card - the originals aren't on this PC any "
+                    "more. This build would permanently delete them, because \"Keep videos on the SD "
+                    "card\" is off.\n\nDelete them from the card?", icon="warning", default="no"):
+                return
         args = ["build", *folders, "--out", sd, "--quality", self.quality.get(),
                 "--fps", str(self.fps.get()), "--audio-rate", str(self.audio.get())]
         if self.row_order:
             args += ["--row-order", *self.row_order]
         if self.prune.get():
             args.append("--prune")
+        if self.keep.get():
+            args.append("--keep-missing")
         if self.force.get():
             args.append("--force")
         self.run(args, "Scanning folders…")
+
+    def card_only(self):
+        """Shows on the card whose originals are gone: {name: [ids]}"""
+        sd = self.sd.get().strip()
+        try:
+            return self._reelds().card_only_shows(sd) if sd and Path(sd).is_dir() else {}
+        except (OSError, ValueError, KeyError):
+            return {}
+
+    def remove_kept(self):
+        if self.proc or self.formatting:
+            messagebox.showinfo("ReelDS", "Wait until ReelDS has finished what it's doing.")
+            return
+        shows = self.card_only()
+        if not shows:
+            messagebox.showinfo("ReelDS", "Nothing on this card is without its original on the PC.\n\nTo take "
+                                "off a show that is still in your folders, move it out of them and build again.")
+            return
+        win = tk.Toplevel(self.root)
+        win.title("Remove from card")
+        win.transient(self.root)
+        frm = ttk.Frame(win, padding=12)
+        frm.pack(fill="both", expand=True)
+        ttk.Label(frm, wraplength=360, justify="left",
+                  text="These are only on the SD card. Once removed, they can't be brought back from "
+                       "this PC.").pack(anchor="w")
+        lb = tk.Listbox(frm, height=min(14, max(5, len(shows))), width=48, activestyle="none",
+                        selectmode="extended", exportselection=False)
+        lb.pack(fill="both", expand=True, pady=8)
+        names = list(shows)
+        for n in names:
+            lb.insert("end", f"{n}  ({len(shows[n])})")
+
+        def remove():
+            pick = [names[i] for i in lb.curselection()]
+            if not pick or not messagebox.askyesno(
+                    "ReelDS", "Permanently remove from the card?\n\n" + "\n".join(pick[:12]) +
+                    (f"\n…and {len(pick) - 12} more" if len(pick) > 12 else ""),
+                    icon="warning", default="no", parent=win):
+                return
+            try:
+                self._reelds().remove_from_card(self.sd.get().strip(), [v for n in pick for v in shows[n]])
+            except OSError as exc:
+                messagebox.showerror("ReelDS", f"Couldn't update the card:\n{exc}", parent=win)
+                return
+            win.destroy()
+            self.status.set("Marked for removal - press Build SD card to finish.")
+
+        bar = ttk.Frame(frm)
+        bar.pack(fill="x")
+        ttk.Button(bar, text="Cancel", command=win.destroy).pack(side="right")
+        ttk.Button(bar, text="Remove", command=remove).pack(side="right", padx=6)
+        win.grab_set()
 
     def start_selftest(self):
         self.run(["selftest"], "Checking setup…")
@@ -491,7 +559,8 @@ class App:
         self.root.update_idletasks()
         try:
             r = self._reelds()
-            order = r.order_rows(r.home_row_names(folders), self.row_order)
+            order = r.order_rows(r.home_row_names(
+                folders, sd=self.sd.get().strip() if self.keep.get() else None), self.row_order)
         except Exception as exc:
             messagebox.showerror("ReelDS", f"Couldn't read the folders:\n{exc}")
             return

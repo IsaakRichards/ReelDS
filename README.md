@@ -55,6 +55,10 @@ reelds.cmd build "D:\Videos\Movies" "D:\Videos\Shows" --out E:\          (Window
   ```
 * Re-running is incremental: only new or changed files are encoded. `--prune` deletes
   encoded titles that are no longer in your library. `--force` re-encodes everything.
+* **Deleting the originals.** With *Keep videos on the SD card after I delete them from this PC*
+  (`--keep-missing`), a video stays in the menu once its original is gone. Build once first: the
+  details are recorded on the card in `reelds/pc/`. *Remove from card…* takes such shows off again.
+  The card is then the only copy, and it can't be re-encoded at other settings.
 * Optional sidecars next to a video, same base name:
   * `Movie.jpg/.png/.webp` – artwork (otherwise the best-looking frame is picked automatically)
   * `Movie.txt` – description. Optional first lines `title: …`, `year: …`, `category: …`
