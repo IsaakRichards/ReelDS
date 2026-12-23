@@ -31,6 +31,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from fractions import Fraction
@@ -43,6 +44,7 @@ from PIL import Image, ImageDraw, ImageFont
 # constants shared with the DS side (keep in sync with source/*.h)
 # --------------------------------------------------------------------------------------
 ENCODER_VERSION = 1
+WRITE_CHUNK = 1 << 20   # write to the card in 1 MB pieces: small ones crawl on network shares
 SCREEN_W, SCREEN_H = 256, 192
 TILE_W, TILE_H = 72, 40
 HEADER_W, HEADER_H = 256, 20
@@ -457,7 +459,7 @@ def _encode_body(src, proc, tmp_v, out_v, out_a, fsize, H, enc, min_gop, max_gop
     base_lam = enc.lam
     budget = st["max_rate"] * 1024 * fps.denominator / fps.numerator  # bytes per frame
 
-    with open(tmp_v, "wb") as f:
+    with open(tmp_v, "wb", buffering=WRITE_CHUNK) as f:
         f.write(b"\0" * RDV_HEADER.size)
 
         def flush(gop):
@@ -518,10 +520,22 @@ def _encode_body(src, proc, tmp_v, out_v, out_a, fsize, H, enc, min_gop, max_gop
             dur = state["n"] * fps.denominator / fps.numerator
             acmd = [ffmpeg_exe(), "-nostdin", "-v", "error", "-y", "-f", "lavfi",
                     "-i", f"anullsrc=r={rate}:cl=mono", "-t", f"{dur:.3f}"]
-        acmd += ["-ac", "1", "-ar", str(rate), "-f", "s16le", "-acodec", "pcm_s16le", str(out_a)]
-        r = subprocess.run(acmd, capture_output=True, text=True, **NO_WINDOW)
-        if r.returncode != 0:
-            raise RuntimeError(f"ffmpeg audio failed: {r.stderr.strip()[:200]}")
+        acmd += ["-ac", "1", "-ar", str(rate), "-f", "s16le", "-acodec", "pcm_s16le", "-"]
+        with tempfile.TemporaryFile() as err, open(out_a, "wb", buffering=0) as fa:
+            ap = subprocess.Popen(acmd, stdout=subprocess.PIPE, stderr=err, bufsize=WRITE_CHUNK, **NO_WINDOW)
+            try:
+                while chunk := ap.stdout.read(WRITE_CHUNK):
+                    while chunk:
+                        chunk = chunk[fa.write(chunk):]
+            except BaseException:
+                ap.kill()
+                raise
+            finally:
+                ap.stdout.close()
+                ap.wait()
+            if ap.returncode != 0:
+                err.seek(0)
+                raise RuntimeError(f"ffmpeg audio failed: {err.read().decode(errors='replace').strip()[:200]}")
         n_samples = out_a.stat().st_size // 2
 
         f.seek(0)
