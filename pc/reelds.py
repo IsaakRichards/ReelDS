@@ -75,6 +75,14 @@ BG_RGB = (20, 20, 20)
 RED = (229, 9, 20)
 GREY = (170, 170, 170)
 
+# Started without a console (the GUI runs under pythonw), Windows would open a new console
+# window for every ffmpeg we launch; ask it not to. In a terminal nothing changes.
+NO_WINDOW = {}
+if sys.platform == "win32":
+    import ctypes
+    if not ctypes.windll.kernel32.GetConsoleWindow():
+        NO_WINDOW = {"creationflags": subprocess.CREATE_NO_WINDOW}
+
 BAYER4 = (np.array([[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]],
                    dtype=np.float32) + 0.5) / 16.0 - 0.5
 
@@ -146,7 +154,8 @@ def ff_caps():
     if _FF_CAPS is None:
         out = ""
         for what in ("-filters", "-encoders"):
-            r = subprocess.run([ffmpeg_exe(), "-hide_banner", what], capture_output=True, text=True)
+            r = subprocess.run([ffmpeg_exe(), "-hide_banner", what], capture_output=True, text=True,
+                               **NO_WINDOW)
             out += r.stdout
         names = set()
         for ln in out.splitlines():
@@ -187,7 +196,7 @@ def parse_rate(txt: str) -> Fraction:
 def probe(path: Path) -> dict:
     """Read stream info from `ffmpeg -i` (no ffprobe needed, so one bundled binary suffices)."""
     r = subprocess.run([ffmpeg_exe(), "-hide_banner", "-nostdin", "-i", str(path)],
-                       capture_output=True, text=True, errors="replace")
+                       capture_output=True, text=True, errors="replace", **NO_WINDOW)
     txt = r.stderr
     vids = [ln for ln in txt.splitlines()
             if re.search(r"Stream #\d+:\d+.*: Video:", ln) and "attached pic" not in ln]
@@ -423,7 +432,7 @@ def encode_video(job):
         vf.append(f"pad={SCREEN_W}:{H}:{(SCREEN_W - sw) // 2}:0:black")
     cmd = [ffmpeg_exe(), "-nostdin", "-v", "error", "-i", str(src), "-map", "0:v:0",
            "-vf", ",".join(vf), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, bufsize=1 << 20)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, bufsize=1 << 20, **NO_WINDOW)
     fsize = SCREEN_W * H * 3
     enc = FrameEncoder(H, q["lam"], q["skip_max"], st["dither"])
     min_gop = max(4, int(fps / 2))
@@ -510,7 +519,7 @@ def _encode_body(src, proc, tmp_v, out_v, out_a, fsize, H, enc, min_gop, max_gop
             acmd = [ffmpeg_exe(), "-nostdin", "-v", "error", "-y", "-f", "lavfi",
                     "-i", f"anullsrc=r={rate}:cl=mono", "-t", f"{dur:.3f}"]
         acmd += ["-ac", "1", "-ar", str(rate), "-f", "s16le", "-acodec", "pcm_s16le", str(out_a)]
-        r = subprocess.run(acmd, capture_output=True, text=True)
+        r = subprocess.run(acmd, capture_output=True, text=True, **NO_WINDOW)
         if r.returncode != 0:
             raise RuntimeError(f"ffmpeg audio failed: {r.stderr.strip()[:200]}")
         n_samples = out_a.stat().st_size // 2
@@ -532,7 +541,7 @@ def _encode_body(src, proc, tmp_v, out_v, out_a, fsize, H, enc, min_gop, max_gop
 def grab_frame(src: Path, t: float):
     cmd = [ffmpeg_exe(), "-nostdin", "-v", "error", "-ss", f"{t:.2f}", "-i", str(src), "-frames:v", "1",
            "-vf", "scale=-2:270:flags=area,setsar=1", "-f", "image2pipe", "-vcodec", "png", "-"]
-    r = subprocess.run(cmd, capture_output=True)
+    r = subprocess.run(cmd, capture_output=True, **NO_WINDOW)
     if r.returncode != 0 or not r.stdout:
         return None
     return Image.open(io.BytesIO(r.stdout)).convert("RGB")
@@ -1303,7 +1312,7 @@ def cmd_preview(a):
         cmd += ["-f", "s16le", "-ar", str(info["rate"]), "-ac", "1", "-i", str(rda)]
     vcodec = ["-c:v", "libx264", "-crf", "16"] if "libx264" in ff_caps() else ["-c:v", "mpeg4", "-q:v", "2"]
     cmd += ["-vf", "scale=768:576:flags=neighbor", *vcodec, "-pix_fmt", "yuv420p", "-shortest", a.out]
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE)
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, **NO_WINDOW)
     screen = np.zeros((SCREEN_H, SCREEN_W, 3), np.uint8)
     for i, rgb, _ in iter_decoded(a.file):
         if a.max_frames and i >= a.max_frames:
@@ -1412,7 +1421,7 @@ def cmd_selftest(a):
         clip = td / "lib" / "Test" / "Self.Test.2024.mp4"
         r = subprocess.run([ff, "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=24",
                             "-f", "lavfi", "-i", "sine=f=440:r=44100", "-t", "3", "-pix_fmt", "yuv420p",
-                            str(clip)], capture_output=True, text=True)
+                            str(clip)], capture_output=True, text=True, **NO_WINDOW)
         if r.returncode != 0:
             sys.exit("selftest: ffmpeg could not create a test clip: " + r.stderr[:300])
         ns = argparse.Namespace(library=[str(td / "lib")], out=str(td / "sd"), cache=str(td / "cache"),
