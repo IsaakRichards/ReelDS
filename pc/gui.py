@@ -361,7 +361,7 @@ class App:
         self.log.delete("1.0", "end")
         self.log["state"] = "disabled"
         self.progress["value"] = 0
-        self.n_jobs, self.file_pct = 0, {}
+        self.n_jobs, self.file_pct, self.waiting = 0, {}, set()
         self.cancelled = False
         self.status.set(title)
         self.set_busy(True)
@@ -518,6 +518,13 @@ class App:
             self.n_jobs = int(m.group(1))
             self.status.set(f"Encoding {self.n_jobs} video(s)…")
             return
+        m = re.match(r"\s*\[(.+?)\] (waiting|resuming|retrying): ", line)
+        if m:
+            if m.group(2) == "waiting":
+                self.waiting.add(m.group(1))
+            else:
+                self.waiting.discard(m.group(1))
+            self.file_pct.pop(m.group(1), None)     # that video starts over
         m = re.match(r"\s*\[(.+?)\] (\d+)%", line)
         if m:
             self.file_pct[m.group(1)] = int(m.group(2))
@@ -532,6 +539,8 @@ class App:
             self.progress["value"] = min(99, pct)
             done = sum(1 for v in self.file_pct.values() if v >= 100)
             self.status.set(f"Encoding… {done} of {self.n_jobs} done ({pct:.0f}%)")
+        if self.waiting:
+            self.status.set("The SD card has disappeared. Waiting for it to come back…")
         if line.startswith("catalog:"):
             self.status.set("Writing menu…")
 

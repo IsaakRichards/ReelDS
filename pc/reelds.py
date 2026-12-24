@@ -22,6 +22,7 @@ launchers in the repo root provide all of these from vendor/, so nothing has to 
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import io
 import json
@@ -45,6 +46,8 @@ from PIL import Image, ImageDraw, ImageFont
 # --------------------------------------------------------------------------------------
 ENCODER_VERSION = 1
 WRITE_CHUNK = 1 << 20   # write to the card in 1 MB pieces: small ones crawl on network shares
+CARD_POLL = 10          # seconds between looks for a card that has disappeared
+CARD_RETRIES = 5        # tries per video when writing fails although the card is there
 SCREEN_W, SCREEN_H = 256, 192
 TILE_W, TILE_H = 72, 40
 HEADER_W, HEADER_H = 256, 20
@@ -448,7 +451,10 @@ def encode_video(job):
     except BaseException:
         proc.kill()
         proc.wait()
-        tmp_v.unlink(missing_ok=True)
+        try:
+            tmp_v.unlink(missing_ok=True)
+        except OSError:     # the card is gone; don't hide the error that got us here
+            pass
         raise
 
 
@@ -550,6 +556,45 @@ def _encode_body(src, proc, tmp_v, out_v, out_a, fsize, H, enc, min_gop, max_gop
         f"{kbps:.0f} KB/s video, encoded at {state['n'] / max(dt, 0.001):.0f} fps")
     return {"frames": state["n"], "fps_num": fps.numerator, "fps_den": fps.denominator,
             "duration": secs, "height": H}
+
+
+def card_ready(vid_dir: Path) -> bool:
+    """Can the card be written to? False only while it is missing (pulled out, or its share dropped)."""
+    probe_f = vid_dir / f"probe-{os.getpid()}.tmp"
+    try:
+        probe_f.write_bytes(b"ok")
+        probe_f.unlink()
+    except OSError as exc:      # full or write-protected: there, and waiting wouldn't help
+        return exc.errno in (errno.ENOSPC, errno.EACCES, errno.EROFS) and vid_dir.is_dir()
+    return True
+
+
+def wait_for_card(vid_dir: Path, label: str):
+    if card_ready(vid_dir):
+        return
+    log(f"  [{label}] waiting: the SD card has disappeared; carrying on when it is back")
+    while not card_ready(vid_dir):
+        time.sleep(CARD_POLL)
+    log(f"  [{label}] resuming: the SD card is back")
+
+
+def encode_job(job):
+    """encode_video, but a card that drops out is waited for and the video started over."""
+    vid_dir = Path(job["out_v"]).parent
+    tries = 0
+    while True:
+        try:
+            return encode_video(job)
+        except OSError as exc:
+            if exc.errno == errno.ENOSPC:
+                raise
+            if card_ready(vid_dir):     # a short dropout, or something a retry won't cure
+                tries += 1
+                if tries >= CARD_RETRIES:
+                    raise
+                log(f"  [{job['label']}] retrying: {exc}")
+                time.sleep(CARD_POLL)
+            wait_for_card(vid_dir, job["label"])
 
 
 def grab_frame(src: Path, t: float):
@@ -1164,12 +1209,13 @@ def cmd_build(a):
     log(f"found {len(entries)} video(s)" + (f", {len(kept)} of them only on the card" if kept else ""))
 
     jobs = []
+    on_card = set(os.listdir(vid_dir))  # fails if the card is gone, rather than finding nothing on it
     for e in entries:
         if e["kept"]:
             continue
         m = manifest.get(e["id"])
         out_v, out_a = vid_dir / f"{e['id']}.rdv", vid_dir / f"{e['id']}.rda"
-        if m and m.get("sig") == e["sig"] and out_v.exists() and out_a.exists() and not a.force:
+        if m and m.get("sig") == e["sig"] and {out_v.name, out_a.name} <= on_card and not a.force:
             e["tech"] = m["tech"]
             continue
         jobs.append({"src": str(e["path"]), "out_v": str(out_v), "out_a": str(out_a),
@@ -1180,7 +1226,7 @@ def cmd_build(a):
         log(f"encoding {len(jobs)} video(s) with {a.jobs} worker(s)...")
         by_id = {e["id"]: e for e in entries}
         with ProcessPoolExecutor(max_workers=a.jobs) as ex:
-            futs = {ex.submit(encode_video, j): j for j in jobs}
+            futs = {ex.submit(encode_job, j): j for j in jobs}
             for fut in as_completed(futs):
                 j = futs[fut]
                 try:
@@ -1193,6 +1239,8 @@ def cmd_build(a):
                 e["tech"] = tech
                 manifest[e["id"]] = {"sig": e["sig"], "tech": tech, "src": str(e["path"])}
                 man_path.write_text(json.dumps(manifest, indent=1))
+        wait_for_card(vid_dir, "menu")
+    n_failed = sum(1 for e in entries if e.get("failed"))
     entries = [e for e in entries if not e.get("failed") and "tech" in e]
     if not entries:
         sys.exit("nothing encoded successfully; catalog not written")
@@ -1285,7 +1333,7 @@ def cmd_build(a):
             "their originals on this PC")
     total = sum(f.stat().st_size for f in vid_dir.iterdir() if f.is_file())
     log(f"catalog: {len(pages[0]['rows'])} row(s), {len(pages) - 1} show(s), {len(entries)} video(s), "
-        f"{total / 2**20:.0f} MB in {vid_dir}")
+        f"{total / 2**20:.0f} MB in {vid_dir}" + (f" - {n_failed} FAILED, see the log" if n_failed else ""))
 
 
 def read_show(folder: Path) -> dict:

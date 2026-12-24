@@ -55,6 +55,8 @@ reelds.cmd build "D:\Videos\Movies" "D:\Videos\Shows" --out E:\          (Window
   ```
 * Re-running is incremental: only new or changed files are encoded. `--prune` deletes
   encoded titles that are no longer in your library. `--force` re-encodes everything.
+* If the card drops out during a build (pulled out, or a network share that disconnects), ReelDS waits
+  for it and starts the interrupted videos over.
 * **Deleting the originals.** With *Keep videos on the SD card after I delete them from this PC*
   (`--keep-missing`), a video stays in the menu once its original is gone. Build once first: the
   details are recorded on the card in `reelds/pc/`. *Remove from card…* takes such shows off again.
