@@ -33,13 +33,16 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
+
+import native
 
 # --------------------------------------------------------------------------------------
 # constants shared with the DS side (keep in sync with source/*.h)
@@ -348,6 +351,33 @@ class FrameEncoder:
         return bytes(out)
 
 
+class NumpyGops:
+    """The encoder above with the interface of native.NativeEncoder, for computers without a compiled one."""
+    def __init__(self, height, lam, skip_max, dither):
+        self.enc = FrameEncoder(height, lam, skip_max, dither)
+        self.base_lam = lam
+        self.build_palette = build_palette
+        self.set_palette = self.enc.set_palette
+
+    def encode_gop(self, frames, budget):
+        enc, out = self.enc, bytearray()
+        for i, fr in enumerate(frames):
+            payload = enc.encode(fr, i == 0)
+            # crude rate control: keep the stream inside what the SD card can feed
+            if i and len(payload) > budget:
+                enc.lam = min(enc.lam * 1.25, self.base_lam * 40)
+            elif i:
+                enc.lam = max(self.base_lam, enc.lam * 0.97)
+            out += struct.pack("<I", len(payload)) + payload
+        return out
+
+
+def gop_encoder(height, lam, skip_max, dither):
+    if native.LIB:
+        return native.NativeEncoder(height, lam, skip_max, BAYER4 * dither)
+    return NumpyGops(height, lam, skip_max, dither)
+
+
 def build_ops(mode, pays):
     n_blocks = len(mode)
     # trailing skips are implicit
@@ -439,7 +469,7 @@ def encode_video(job):
            "-vf", ",".join(vf), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, bufsize=1 << 20, **NO_WINDOW)
     fsize = SCREEN_W * H * 3
-    enc = FrameEncoder(H, q["lam"], q["skip_max"], st["dither"])
+    enc = gop_encoder(H, q["lam"], q["skip_max"], st["dither"])
     min_gop = max(4, int(fps / 2))
     max_gop = max(min_gop, int(round(float(fps) * st["keyint"])))
     est_frames = max(1, int(p["duration"] * float(fps)))
@@ -458,54 +488,98 @@ def encode_video(job):
         raise
 
 
+def encode_audio(src, out_a, st, silence, stop):
+    """Sound track to 16-bit mono. silence: seconds of it to write for a video that has no sound."""
+    rate = st["audio_rate"]
+    if silence is None:
+        cmd = [ffmpeg_exe(), "-nostdin", "-v", "error", "-y", "-i", str(src), "-map", "0:a:0", "-vn"]
+        if st["audio_boost"]:
+            cmd += ["-af", "dynaudnorm=f=200:g=15:p=0.9"]
+    else:
+        cmd = [ffmpeg_exe(), "-nostdin", "-v", "error", "-y", "-f", "lavfi",
+               "-i", f"anullsrc=r={rate}:cl=mono", "-t", f"{silence:.3f}"]
+    cmd += ["-ac", "1", "-ar", str(rate), "-f", "s16le", "-acodec", "pcm_s16le", "-"]
+    with tempfile.TemporaryFile() as err, open(out_a, "wb", buffering=0) as fa:
+        ap = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err, bufsize=WRITE_CHUNK, **NO_WINDOW)
+        try:
+            while chunk := ap.stdout.read(WRITE_CHUNK):
+                if stop.is_set():
+                    raise RuntimeError("stopped")
+                while chunk:
+                    chunk = chunk[fa.write(chunk):]
+        except BaseException:
+            ap.kill()
+            raise
+        finally:
+            ap.stdout.close()
+            ap.wait()
+        if ap.returncode != 0:
+            err.seek(0)
+            raise RuntimeError(f"ffmpeg audio failed: {err.read().decode(errors='replace').strip()[:200]}")
+
+
 def _encode_body(src, proc, tmp_v, out_v, out_a, fsize, H, enc, min_gop, max_gop, est_frames, fps, st, p, name):
     kfs = []
     state = {"n": 0, "bytes": 0, "next_report": 0.1}
     t0 = time.time()
-    base_lam = enc.lam
     budget = st["max_rate"] * 1024 * fps.denominator / fps.numerator  # bytes per frame
+    rate = st["audio_rate"]
 
-    with open(tmp_v, "wb", buffering=WRITE_CHUNK) as f:
-        f.write(b"\0" * RDV_HEADER.size)
+    # Three things run side by side: this thread collects frames into scenes, one thread turns the
+    # scenes before that into file data, and one converts the sound.
+    stop = threading.Event()
+    with ThreadPoolExecutor(1) as video_pool, ThreadPoolExecutor(1) as audio_pool, \
+            open(tmp_v, "wb", buffering=WRITE_CHUNK) as f:
+        audio = audio_pool.submit(encode_audio, src, out_a, st, None, stop) if p["has_audio"] else None
+        try:
+            f.write(b"\0" * RDV_HEADER.size)
 
-        def flush(gop):
-            if not gop:
-                return
-            enc.set_palette(build_palette(gop))
-            for i, fr in enumerate(gop):
-                if i == 0:
-                    kfs.append((state["n"], f.tell()))
-                payload = enc.encode(fr, i == 0)
-                # crude rate control: keep the stream inside what the SD card can feed
-                if i and len(payload) > budget:
-                    enc.lam = min(enc.lam * 1.25, base_lam * 40)
-                elif i:
-                    enc.lam = max(base_lam, enc.lam * 0.97)
-                f.write(struct.pack("<I", len(payload)))
-                f.write(payload)
-                state["n"] += 1
-                state["bytes"] += len(payload) + 4
-            if state["n"] / est_frames >= state["next_report"]:
-                log(f"  [{name}] {min(99, int(100 * state['n'] / est_frames))}%")
-                state["next_report"] += 0.1
+            def encode(buf, n):
+                frames = buf[:n]
+                enc.set_palette(enc.build_palette(frames))
+                kfs.append((state["n"], f.tell()))
+                data = enc.encode_gop(frames, budget)
+                f.write(data)
+                state["n"] += n
+                state["bytes"] += len(data)
+                if state["n"] / est_frames >= state["next_report"]:
+                    log(f"  [{name}] {min(99, int(100 * state['n'] / est_frames))}%")
+                    state["next_report"] += 0.1
 
-        gop, prev_l = [], None
-        while True:
-            buf = proc.stdout.read(fsize)
-            if not buf or len(buf) < fsize:
-                break
-            fr = np.frombuffer(buf, np.uint8).reshape(H, SCREEN_W, 3)
-            lum = scene_luma(fr)
-            cut = prev_l is not None and len(gop) >= min_gop and np.abs(lum - prev_l).mean() > 28
-            if cut or len(gop) >= max_gop:
-                flush(gop)
-                gop = []
-            gop.append(fr)
-            prev_l = lum
-        flush(gop)
-        proc.wait()
-        if proc.returncode != 0 or state["n"] == 0:
-            raise RuntimeError("ffmpeg video decode failed")
+            bufs = [np.empty((max_gop, H, SCREEN_W, 3), np.uint8) for _ in range(3)]
+            work = [None] * len(bufs)       # the encoding each buffer is tied up in
+            cur = n = 0
+            prev_l = None
+            frame = np.empty((H, SCREEN_W, 3), np.uint8)
+            view = memoryview(frame).cast("B")
+            while proc.stdout.readinto(view) == fsize:
+                lum = scene_luma(frame)
+                cut = prev_l is not None and n >= min_gop and np.abs(lum - prev_l).mean() > 28
+                if cut or n >= max_gop:
+                    work[cur] = video_pool.submit(encode, bufs[cur], n)
+                    cur, n = (cur + 1) % len(bufs), 0
+                    if work[cur]:
+                        work[cur].result()
+                    if audio and audio.done():
+                        audio.result()      # don't finish the picture if the sound went wrong
+                bufs[cur][n] = frame
+                n += 1
+                prev_l = lum
+            for k in range(1, len(bufs)):   # oldest first
+                if work[(cur + k) % len(bufs)]:
+                    work[(cur + k) % len(bufs)].result()
+            if n:
+                encode(bufs[cur], n)
+            proc.wait()
+            if proc.returncode != 0 or state["n"] == 0:
+                raise RuntimeError("ffmpeg video decode failed")
+            if audio:
+                audio.result()
+            else:
+                encode_audio(src, out_a, st, state["n"] * fps.denominator / fps.numerator, stop)
+        except BaseException:
+            stop.set()
+            raise
 
         kf_off = f.tell()
         for fn, off in kfs:
@@ -513,35 +587,6 @@ def _encode_body(src, proc, tmp_v, out_v, out_a, fsize, H, enc, min_gop, max_gop
         if f.tell() > 0x7FFFFFFF:
             raise RuntimeError("encoded video > 2 GB; use --quality low or a lower --fps")
 
-        # ---- audio ----
-        rate = st["audio_rate"]
-        af = []
-        if st["audio_boost"]:
-            af.append("dynaudnorm=f=200:g=15:p=0.9")
-        if p["has_audio"]:
-            acmd = [ffmpeg_exe(), "-nostdin", "-v", "error", "-y", "-i", str(src), "-map", "0:a:0", "-vn"]
-            if af:
-                acmd += ["-af", ",".join(af)]
-        else:
-            dur = state["n"] * fps.denominator / fps.numerator
-            acmd = [ffmpeg_exe(), "-nostdin", "-v", "error", "-y", "-f", "lavfi",
-                    "-i", f"anullsrc=r={rate}:cl=mono", "-t", f"{dur:.3f}"]
-        acmd += ["-ac", "1", "-ar", str(rate), "-f", "s16le", "-acodec", "pcm_s16le", "-"]
-        with tempfile.TemporaryFile() as err, open(out_a, "wb", buffering=0) as fa:
-            ap = subprocess.Popen(acmd, stdout=subprocess.PIPE, stderr=err, bufsize=WRITE_CHUNK, **NO_WINDOW)
-            try:
-                while chunk := ap.stdout.read(WRITE_CHUNK):
-                    while chunk:
-                        chunk = chunk[fa.write(chunk):]
-            except BaseException:
-                ap.kill()
-                raise
-            finally:
-                ap.stdout.close()
-                ap.wait()
-            if ap.returncode != 0:
-                err.seek(0)
-                raise RuntimeError(f"ffmpeg audio failed: {err.read().decode(errors='replace').strip()[:200]}")
         n_samples = out_a.stat().st_size // 2
 
         f.seek(0)
@@ -1630,6 +1675,7 @@ def cmd_selftest(a):
     print(f"platform : {platform.system()} {platform.machine()}  (Python {platform.python_version()})")
     print(f"ffmpeg   : {ff}")
     print(f"numpy {np.__version__}, Pillow {Image.__version__}")
+    print(f"encoder  : {'compiled' if native.LIB else 'NumPy (slow)'}")
     with tempfile.TemporaryDirectory() as td:
         td = Path(td)
         (td / "lib" / "Test").mkdir(parents=True)

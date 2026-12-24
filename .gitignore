@@ -4,3 +4,5 @@ ds/*.elf
 __pycache__/
 *.pyc
 .runtime/
+pc/reelds_codec.so
+pc/reelds_codec.dylib

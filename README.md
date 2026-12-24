@@ -8,6 +8,7 @@ bytes from the SD card, copies 4×4 pixel blocks and blits pre-rendered bitmaps.
 
 ```
 reelds.cmd/.sh    encoder launchers (bundled runtime, any OS)
+native/           the encoder's fast part in C (compiled copy for Windows in pc/)
 vendor/           portable Python + numpy + Pillow + ffmpeg per platform
 pc/reelds.py      PC builder: encode library -> SD card layout (+ preview/mock tools)
 ds/               DSi app (C, BlocksDS)
@@ -166,6 +167,9 @@ u16 mask). Missing trailing ops mean "skip". Keyframe table `{u32 frame, u32 off
 * **The PC side and the codec are tested** (C decoder, Python decoder and the encoder's own
   reconstruction agree bit-for-bit). The DSi app builds cleanly with BlocksDS (see the Actions
   tab for `reelds.nds`) **but has not been run on real hardware yet**.
+* **The compiled encoder** (`native/codec.c`) ships ready-built for Windows. On Linux and macOS run
+  `native/build.sh` once (needs a C compiler); without it the much slower NumPy encoder does the same job.
+  Rebuild on Windows with `native\build.cmd` (GCC). `REELDS_NATIVE=0` forces the NumPy one.
 * Mono audio only. Each `.rdv` must stay under 2 GB (the encoder refuses beyond that).
 * Palettes change at scene cuts; very colourful long scenes can band a little — try
   `--quality high` or a higher `--dither`.
